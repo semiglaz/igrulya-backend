@@ -87,6 +87,10 @@ class Settings(BaseSettings):
     telegram_bot_token: str | None = None
     telegram_admin_chat_ids: str = ""
     telegram_notifications_enabled: bool = True
+    # New MAX support bot: leave blank to keep intake and delivery disabled.
+    max_support_bot_token: str | None = None
+    max_support_webhook_secret: str | None = None
+    max_support_operator_ids: str = ""
     cors_allowed_origins: str = "https://igrulyashop.ru,https://www.igrulyashop.ru,https://admin.igrulyashop.ru"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

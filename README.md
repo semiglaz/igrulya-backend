@@ -132,3 +132,7 @@ The container runs Uvicorn as a non-root user and exposes port `8000`.
 ---
 
 Maintained as part of the ИГРУЛЯ project.
+
+## MAX support
+
+See [MAX support setup](docs/max-support.md).

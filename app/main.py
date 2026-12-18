@@ -12,6 +12,8 @@ from pathlib import Path, PurePosixPath
 from app.core.config import settings
 from app.core.request_size_limit import RequestBodySizeLimitMiddleware
 from app.core.security_headers import SecurityHeadersMiddleware
+from app.api.max_support import router as max_support_router
+from app.notifications.max_support_worker import run_forever as run_max_support_worker
 from app.api.health import router as health_router
 from app.api.auth import router as auth_router
 from app.api.catalog import router as catalog_router
@@ -39,6 +41,7 @@ from app.notifications.worker import run_forever as run_telegram_worker
 log = logging.getLogger("igrulya.api")
 telegram_worker_task: asyncio.Task | None = None
 review_media_cleanup_task: asyncio.Task | None = None
+max_support_worker_task: asyncio.Task | None = None
 
 _docs_enabled = (
     settings.api_docs_enabled
@@ -64,6 +67,7 @@ app.add_middleware(
 )
 app.add_middleware(SecurityHeadersMiddleware)
 app.include_router(health_router)
+app.include_router(max_support_router, prefix=settings.api_v1_prefix)
 app.include_router(auth_router, prefix=settings.api_v1_prefix)
 app.include_router(catalog_router, prefix=settings.api_v1_prefix)
 app.include_router(admin_router, prefix=settings.api_v1_prefix)
@@ -213,3 +217,20 @@ async def stop_review_media_cleanup():
         except asyncio.CancelledError:
             pass
         review_media_cleanup_task = None
+
+
+@app.on_event("startup")
+async def start_max_support():
+    global max_support_worker_task
+    if settings.max_support_bot_token and len(settings.max_support_webhook_secret or "") >= 24:
+        max_support_worker_task = asyncio.create_task(run_max_support_worker(), name="max-support-outbox")
+
+
+@app.on_event("shutdown")
+async def stop_max_support():
+    if max_support_worker_task is not None:
+        max_support_worker_task.cancel()
+        try:
+            await max_support_worker_task
+        except asyncio.CancelledError:
+            pass

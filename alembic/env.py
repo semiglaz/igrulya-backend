@@ -6,6 +6,7 @@ from alembic import context
 from app.core.config import settings
 from app.models.base import Base
 import app.models.entities  # noqa: F401
+import app.models.support  # noqa: F401
 
 config = context.config
 if config.config_file_name:

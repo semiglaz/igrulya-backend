@@ -4,6 +4,7 @@ from app.models.entities import Permission, Role, RolePermission, StaffAccount, 
 from app.core.security import hash_password
 
 PERMISSIONS = {
+    "support.read": "Просмотр зарегистрированных обращений MAX",
     "dashboard.read": "Просмотр панели CRM",
     "products.read": "Просмотр товаров в CRM",
     "products.write": "Создание и изменение товаров",
