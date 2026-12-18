@@ -46,6 +46,7 @@ class User(UUIDPrimaryKey, TimestampMixin, Base):
     phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
     email: Mapped[str | None] = mapped_column(String(320), nullable=True)
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    auth_token_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     is_phone_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_email_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -80,6 +81,16 @@ class AuthActionToken(UUIDPrimaryKey, TimestampMixin, Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
+class RateLimitWindow(Base):
+    __tablename__ = "rate_limit_windows"
+    key_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    window_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    request_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    __table_args__ = (Index("ix_rate_limit_windows_updated_at", "updated_at"),)
+
 class RefreshSession(UUIDPrimaryKey, TimestampMixin, Base):
     """Rotating opaque refresh-token session; only a SHA-256 digest is stored."""
     __tablename__ = "refresh_sessions"
@@ -88,6 +99,7 @@ class RefreshSession(UUIDPrimaryKey, TimestampMixin, Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     replaced_by_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    mfa_verified: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
 
 class UserProfile(UUIDPrimaryKey, TimestampMixin, Base):
     __tablename__ = "user_profiles"
@@ -132,6 +144,7 @@ class Product(UUIDPrimaryKey, TimestampMixin, Base):
     article: Mapped[str | None] = mapped_column(String(80))
     description: Mapped[str | None] = mapped_column(Text)
     retail_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    old_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     purchase_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     # Shipping measurements: weight in grams, dimensions in centimeters.
     weight_grams: Mapped[int | None] = mapped_column(Integer)
@@ -146,6 +159,7 @@ class Product(UUIDPrimaryKey, TimestampMixin, Base):
     images: Mapped[list["ProductImage"]] = relationship(back_populates="product", cascade="save-update, merge")
     __table_args__ = (
         CheckConstraint("retail_price >= 0", name="ck_products_retail_price_nonnegative"),
+        CheckConstraint("old_price IS NULL OR (old_price > 0 AND old_price > retail_price)", name="ck_products_old_price_gt_retail_price"),
         CheckConstraint("purchase_price IS NULL OR purchase_price >= 0", name="ck_products_purchase_price_nonnegative"),
         CheckConstraint("weight_grams IS NULL OR weight_grams > 0", name="ck_products_weight_positive"),
         CheckConstraint("length_cm IS NULL OR length_cm > 0", name="ck_products_length_positive"),
@@ -182,6 +196,25 @@ class ProductReview(UUIDPrimaryKey, TimestampMixin, Base):
     __table_args__ = (
         CheckConstraint("rating >= 1 AND rating <= 5", name="ck_product_reviews_rating"),
         UniqueConstraint("user_id", "order_id", "product_id", name="uq_product_review_user_order_product"),
+    )
+
+class ReviewMediaUpload(UUIDPrimaryKey, Base):
+    __tablename__ = "review_media_uploads"
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id", ondelete="RESTRICT"), nullable=False)
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id", ondelete="RESTRICT"), nullable=False)
+    review_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("product_reviews.id", ondelete="SET NULL"), nullable=True
+    )
+    object_key: Mapped[str] = mapped_column(String(1024), unique=True, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    __table_args__ = (
+        CheckConstraint("size_bytes > 0", name="ck_review_media_uploads_size_positive"),
+        Index("ix_review_media_uploads_user_created", "user_id", "created_at"),
+        Index("ix_review_media_uploads_order_product", "order_id", "product_id"),
     )
 
 class Cart(UUIDPrimaryKey, TimestampMixin, Base):
@@ -254,6 +287,8 @@ class Payment(UUIDPrimaryKey, TimestampMixin, Base):
     currency: Mapped[str] = mapped_column(String(3), default="RUB", nullable=False)
     confirmation_url: Mapped[str | None] = mapped_column(Text)
     raw_response: Mapped[dict | None] = mapped_column(JSON)
+    provider_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    provider_status_cache: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 class PaymentEvent(UUIDPrimaryKey, Base):
     __tablename__ = "payment_events"
@@ -460,6 +495,18 @@ class StaffAccount(UUIDPrimaryKey, TimestampMixin, Base):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), unique=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     two_factor_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    two_factor_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    two_factor_pending_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    two_factor_last_used_step: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+class StaffMfaRecoveryCode(UUIDPrimaryKey, Base):
+    __tablename__ = "staff_mfa_recovery_codes"
+    staff_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("staff_accounts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 class Role(UUIDPrimaryKey, TimestampMixin, Base):
     __tablename__ = "roles"

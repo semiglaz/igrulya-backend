@@ -6,6 +6,7 @@ from app.db import get_db
 from app.models.entities import Category, Product, ProductImage, ProductReview, User
 from app.schemas.catalog import CategoryResponse, ProductResponse, ProductImageResponse, ProductPage
 from app.core.config import settings
+from app.services.pricing import calculate_discount_percent
 from urllib.parse import quote
 
 router = APIRouter(prefix="/catalog", tags=["catalog"])
@@ -33,6 +34,8 @@ def product_to_schema(product: Product) -> ProductResponse:
         article=product.article,
         description=product.description,
         retail_price=product.retail_price,
+        old_price=product.old_price,
+        discount_percent=calculate_discount_percent(product.old_price, product.retail_price),
         currency=product.currency,
         category_id=str(product.category_id) if product.category_id else None,
         images=[

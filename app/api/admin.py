@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFil
 from sqlalchemy import select, func, delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 from app.db import get_db
 from app.models.entities import (
     Category, Product, ProductImage, Warehouse, StockBalance, StockMovement,
@@ -16,6 +17,7 @@ from app.models.entities import (
 )
 from app.schemas.admin import (
     CategoryCreate, CategoryUpdate, ProductCreate, ProductUpdate,
+    ProductImageOrderRequest,
     StockAdjustmentRequest,
     StaffCreateRequest, StaffRoleUpdateRequest, StaffStatusUpdateRequest
 )
@@ -23,6 +25,7 @@ from app.api.admin_deps import require_permission
 from app.api.deps import get_current_user
 from app.core.security import hash_password
 from app.core.config import settings
+from app.services.pricing import calculate_discount_percent
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -91,7 +94,7 @@ async def admin_products(
     page_size: int = Query(default=50, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
-    query = select(Product)
+    query = select(Product).options(selectinload(Product.images))
     if not include_archived:
         query = query.where(Product.is_archived.is_(False))
     if q:
@@ -102,13 +105,22 @@ async def admin_products(
         "items": [{
             "id": str(p.id), "name": p.name, "article": p.article, "description": p.description,
             "category_id": str(p.category_id) if p.category_id else None,
-            "retail_price": str(p.retail_price), "purchase_price": str(p.purchase_price) if p.purchase_price is not None else None,
+            "retail_price": str(p.retail_price), "old_price": str(p.old_price) if p.old_price is not None else None,
+            "discount_percent": calculate_discount_percent(p.old_price, p.retail_price), "purchase_price": str(p.purchase_price) if p.purchase_price is not None else None,
             "weight_grams": p.weight_grams,
             "length_cm": str(p.length_cm) if p.length_cm is not None else None,
             "width_cm": str(p.width_cm) if p.width_cm is not None else None,
             "height_cm": str(p.height_cm) if p.height_cm is not None else None,
             "currency": p.currency, "is_active": p.is_active, "is_archived": p.is_archived,
-            "archived_at": p.archived_at.isoformat() if p.archived_at else None
+            "archived_at": p.archived_at.isoformat() if p.archived_at else None,
+            "images": [{
+                "id": str(image.id),
+                "object_key": image.object_key,
+                "image_url": f"{settings.api_public_base_url.rstrip('/')}/media/{image.object_key}",
+                "alt_text": image.alt_text,
+                "sort_order": image.sort_order,
+                "content_type": image.content_type,
+            } for image in sorted(p.images, key=lambda item: item.sort_order)]
         } for p in rows],
         "page": page, "page_size": page_size, "total": total
     }
@@ -128,7 +140,7 @@ async def create_product(payload: ProductCreate, db: AsyncSession = Depends(get_
         await db.rollback()
         raise HTTPException(status_code=409, detail="Артикул уже используется или нарушено ограничение БД")
     await db.refresh(obj)
-    return {"id": str(obj.id), "name": obj.name}
+    return {"id": str(obj.id), "name": obj.name, "retail_price": str(obj.retail_price), "old_price": str(obj.old_price) if obj.old_price is not None else None, "discount_percent": calculate_discount_percent(obj.old_price, obj.retail_price)}
 
 @router.patch("/products/{product_id}", dependencies=[Depends(require_permission("products.write"))])
 async def update_product(product_id: str, payload: ProductUpdate, db: AsyncSession = Depends(get_db)):
@@ -140,6 +152,10 @@ async def update_product(product_id: str, payload: ProductUpdate, db: AsyncSessi
         values["category_id"] = parse_uuid(values["category_id"], "category_id")
         if await db.get(Category, values["category_id"]) is None:
             raise HTTPException(status_code=404, detail="Категория не найдена")
+    effective_retail_price = values.get("retail_price", obj.retail_price)
+    effective_old_price = values.get("old_price", obj.old_price)
+    if effective_old_price is not None and (effective_old_price <= 0 or effective_old_price <= effective_retail_price):
+        raise HTTPException(status_code=422, detail="old_price должна быть больше нуля и retail_price")
     for key, value in values.items():
         setattr(obj, key, value)
     try:
@@ -148,7 +164,7 @@ async def update_product(product_id: str, payload: ProductUpdate, db: AsyncSessi
         await db.rollback()
         raise HTTPException(status_code=409, detail="Артикул уже используется или нарушено ограничение БД")
     await db.refresh(obj)
-    return {"id": str(obj.id), "name": obj.name}
+    return {"id": str(obj.id), "name": obj.name, "retail_price": str(obj.retail_price), "old_price": str(obj.old_price) if obj.old_price is not None else None, "discount_percent": calculate_discount_percent(obj.old_price, obj.retail_price)}
 
 @router.delete("/products/{product_id}", status_code=200, dependencies=[Depends(require_permission("products.write"))])
 async def delete_product_permanently(product_id: str, request: Request, actor: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
@@ -224,9 +240,17 @@ async def upload_product_image(
     sort_order: int = Form(default=0),
     db: AsyncSession = Depends(get_db),
 ):
-    product = await db.get(Product, parse_uuid(product_id, "product_id"))
+    product = await db.scalar(
+        select(Product).where(Product.id == parse_uuid(product_id, "product_id")).with_for_update()
+    )
     if product is None or product.is_archived:
         raise HTTPException(status_code=404, detail="Товар не найден")
+
+    media_count = await db.scalar(
+        select(func.count(ProductImage.id)).where(ProductImage.product_id == product.id)
+    ) or 0
+    if media_count >= 10:
+        raise HTTPException(status_code=409, detail="К карточке товара можно добавить не более 10 файлов")
 
     allowed_types = {
         "image/jpeg": (".jpg", lambda data: data.startswith(b"\xff\xd8\xff"), settings.media_max_upload_bytes),
@@ -286,6 +310,78 @@ async def upload_product_image(
         raise HTTPException(status_code=409, detail="Не удалось сохранить изображение товара")
     await db.refresh(image)
     return {"id": str(image.id), "object_key": image.object_key}
+
+@router.patch("/products/{product_id}/images/order", dependencies=[Depends(require_permission("products.write"))])
+async def reorder_product_images(
+    product_id: str,
+    payload: ProductImageOrderRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    product = await db.scalar(
+        select(Product).where(Product.id == parse_uuid(product_id, "product_id")).with_for_update()
+    )
+    if product is None or product.is_archived:
+        raise HTTPException(status_code=404, detail="Товар не найден")
+
+    try:
+        requested_ids = [uuid.UUID(value) for value in payload.image_ids]
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Некорректный идентификатор медиафайла")
+    if len(set(requested_ids)) != len(requested_ids):
+        raise HTTPException(status_code=422, detail="Список медиафайлов содержит повторы")
+
+    images = (await db.execute(
+        select(ProductImage).where(ProductImage.product_id == product.id).with_for_update()
+    )).scalars().all()
+    if len(images) != len(requested_ids) or {image.id for image in images} != set(requested_ids):
+        raise HTTPException(status_code=409, detail="Список медиафайлов карточки изменился. Обновите карточку и повторите")
+
+    images_by_id = {image.id: image for image in images}
+    for sort_order, image_id in enumerate(requested_ids):
+        images_by_id[image_id].sort_order = sort_order
+    await db.commit()
+    return {"image_ids": [str(image_id) for image_id in requested_ids]}
+
+@router.delete("/products/{product_id}/images/{image_id}", dependencies=[Depends(require_permission("products.write"))])
+async def delete_product_image(
+    product_id: str,
+    image_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    product = await db.scalar(
+        select(Product).where(Product.id == parse_uuid(product_id, "product_id")).with_for_update()
+    )
+    if product is None:
+        raise HTTPException(status_code=404, detail="Товар не найден")
+    image = await db.scalar(
+        select(ProductImage).where(
+            ProductImage.id == parse_uuid(image_id, "image_id"),
+            ProductImage.product_id == product.id,
+        ).with_for_update()
+    )
+    if image is None:
+        raise HTTPException(status_code=404, detail="Медиафайл не найден в этой карточке")
+
+    object_key = image.object_key
+    await db.delete(image)
+    remaining = (await db.execute(
+        select(ProductImage).where(ProductImage.product_id == product.id)
+        .order_by(ProductImage.sort_order, ProductImage.created_at, ProductImage.id)
+        .with_for_update()
+    )).scalars().all()
+    for sort_order, remaining_image in enumerate(remaining):
+        remaining_image.sort_order = sort_order
+    await db.commit()
+
+    from pathlib import Path
+    root = Path(settings.media_storage_path).resolve()
+    path = (root / object_key).resolve()
+    if root in path.parents:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {"id": image_id, "deleted": True}
 
 @router.get("/warehouses", dependencies=[Depends(require_permission("warehouse.read"))])
 async def list_warehouses(db: AsyncSession = Depends(get_db)):

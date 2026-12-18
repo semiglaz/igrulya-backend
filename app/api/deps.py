@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.db import get_db
 from app.models.entities import User
-from app.core.security import decode_access_token
+from app.core.security import access_token_matches_version, decode_access_token
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -29,4 +29,7 @@ async def get_current_user(
     user = result.scalar_one_or_none()
     if user is None:
         raise unauthorized
+    if not access_token_matches_version(payload.get("ver"), user.auth_token_version):
+        raise unauthorized
+    user._mfa_authenticated = payload.get("mfa") is True
     return user

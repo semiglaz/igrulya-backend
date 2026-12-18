@@ -2,8 +2,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     app_name: str = "IGRULYA API"
-    app_env: str = "development"
+    app_env: str = "production"
     debug: bool = False
+    api_docs_enabled: bool = False
+    # Comma-separated CIDRs for the reverse proxies that set X-Forwarded-For.
+    # Leave unset until the deployment's trusted ingress ranges are confirmed.
+    trusted_proxy_ips: str = ""
+    # Keep this stable across deployments; local/test can fall back to JWT_SECRET_KEY.
+    mfa_encryption_key: str | None = None
     api_v1_prefix: str = "/api/v1"
     database_url: str
     db_echo: bool = False

@@ -1,7 +1,7 @@
 
 """Create append-only shipment event ledger."""
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 from sqlalchemy import inspect
@@ -13,6 +13,35 @@ depends_on = None
 
 
 def upgrade():
+    if context.is_offline_mode():
+        op.execute("""
+        DO $migration$
+        BEGIN
+            IF to_regclass('shipment_events') IS NULL THEN
+                CREATE TABLE shipment_events (
+                    id UUID NOT NULL PRIMARY KEY,
+                    shipment_id UUID NOT NULL REFERENCES shipments(id) ON DELETE RESTRICT,
+                    provider_event_id VARCHAR(180),
+                    provider_status VARCHAR(100),
+                    normalized_status VARCHAR(40) NOT NULL,
+                    description TEXT,
+                    location VARCHAR(250),
+                    event_time TIMESTAMP WITH TIME ZONE,
+                    payload JSON,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+                    CONSTRAINT uq_shipment_events_provider_event_id UNIQUE (provider_event_id)
+                );
+            END IF;
+            IF to_regclass('shipment_events') IS NOT NULL
+               AND to_regclass('ix_shipment_events_shipment_id') IS NULL THEN
+                CREATE INDEX ix_shipment_events_shipment_id
+                ON shipment_events (shipment_id);
+            END IF;
+        END
+        $migration$;
+        """)
+        return
+
     bind = op.get_bind()
     inspector = inspect(bind)
 
@@ -64,6 +93,10 @@ def upgrade():
 
 
 def downgrade():
+    if context.is_offline_mode():
+        op.execute("DROP TABLE IF EXISTS shipment_events")
+        return
+
     bind = op.get_bind()
     inspector = inspect(bind)
 

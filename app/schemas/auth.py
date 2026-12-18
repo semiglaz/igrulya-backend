@@ -29,11 +29,26 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     identifier: str = Field(min_length=3, max_length=320)
     password: str = Field(min_length=1, max_length=128)
+    totp_code: str | None = Field(default=None, min_length=6, max_length=32)
+
+class StaffMfaSetupRequest(BaseModel):
+    identifier: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=1, max_length=128)
+
+class StaffMfaConfirmRequest(StaffMfaSetupRequest):
+    code: str = Field(min_length=6, max_length=32)
 
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_in: int
+
+class StaffMfaSetupResponse(BaseModel):
+    secret: str
+    otpauth_uri: str
+
+class StaffMfaSetupCompleteResponse(TokenResponse):
+    recovery_codes: list[str]
 
 class UserResponse(BaseModel):
     id: str

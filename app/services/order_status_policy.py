@@ -22,6 +22,14 @@ AUTO_EXPIRY_CANCELLATION_COMMENT = (
     "Автоматическая отмена: истёк срок резерва неоплаченного заказа"
 )
 
+
+def is_manually_cancelled(order_status: OrderStatus, latest_history_comment: str | None) -> bool:
+    """Distinguish a customer/staff cancellation from expiry-worker cancellation."""
+    return (
+        order_status == OrderStatus.CANCELLED
+        and latest_history_comment != AUTO_EXPIRY_CANCELLATION_COMMENT
+    )
+
 def can_restore_late_reservation(*, stock_quantity: int, reserved_quantity: int, reservation_quantity: int, order_quantity: int, reservation_released: bool = False) -> bool:
     """Whether this order's own reservation can be reclaimed without stealing others' stock."""
     if min(stock_quantity, reserved_quantity, reservation_quantity, order_quantity) < 0:

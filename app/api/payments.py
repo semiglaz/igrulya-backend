@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import uuid
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -22,8 +22,10 @@ from app.services.loyalty import reverse_order_cashback
 from app.services.automatic_refunds import auto_refund_cancelled_order_payment
 from app.services.order_status_policy import (
     AUTO_EXPIRY_CANCELLATION_COMMENT, can_restore_late_reservation,
+    is_manually_cancelled,
 )
 from app.services.carrier_dispatch import enqueue_paid_order_dispatch, dispatch_paid_order
+from app.services.rate_limiter import enforce_rate_limit
 
 router = APIRouter(prefix="/payments", tags=["payments"])
 
@@ -249,8 +251,16 @@ async def yookassa_webhook(
 
     provider_status = provider_payment.get("status")
     if duplicate:
+        # A previous return check may have recorded the event before a refund
+        # could be started. Retry the idempotent refund recovery for cancelled orders.
+        if provider_status == "succeeded" and order.status == OrderStatus.CANCELLED:
+            await auto_refund_cancelled_order_payment(
+                db, order, payment,
+                reason=f"Автоматический возврат: заказ {order.order_number} отменён до подтверждения оплаты",
+            )
         # Also heal paid orders from the period before automatic dispatch was enabled.
-        if provider_status == "succeeded" and order.payment_status == PaymentStatus.SUCCEEDED:
+        if (provider_status == "succeeded" and order.payment_status == PaymentStatus.SUCCEEDED
+                and order.status not in (OrderStatus.CANCELLED, OrderStatus.WAITING_RESTOCK, OrderStatus.COMPLETED)):
             await enqueue_paid_order_dispatch(db, order)
             await db.commit()
             background_tasks.add_task(_dispatch_paid_order_background, str(order.id))
@@ -406,6 +416,7 @@ async def yookassa_webhook(
 @router.get("/return-status/{order_id}")
 async def get_payment_return_status(
     order_id: str,
+    request: Request,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
@@ -415,12 +426,20 @@ async def get_payment_return_status(
     except ValueError:
         raise HTTPException(status_code=422, detail="Некорректный идентификатор заказа")
 
-    order = await db.scalar(select(Order).where(Order.id == parsed_order_id).with_for_update())
+    # IP throttling applies before order lookup when the deployment's proxy CIDRs
+    # are configured. Resource throttling below only creates buckets for real orders.
+    await enforce_rate_limit(
+        db, request, action="payment_return_ip",
+        ip_limit=120, ip_period=timedelta(minutes=1),
+    )
+
+    # Read identifiers without holding row locks while waiting on YooKassa.
+    order = await db.scalar(select(Order).where(Order.id == parsed_order_id))
     if order is None:
         raise HTTPException(status_code=404, detail="Заказ не найден")
     payment = await db.scalar(
         select(Payment).where(Payment.order_id == order.id)
-        .order_by(Payment.created_at.desc()).limit(1).with_for_update()
+        .order_by(Payment.created_at.desc()).limit(1)
     )
     if payment is None or not payment.provider_payment_id:
         return {
@@ -429,14 +448,56 @@ async def get_payment_return_status(
             "paid": False, "confirmed": False,
         }
 
-    # The return redirect can arrive before the webhook. Query YooKassa directly,
-    # then reconcile the local order once using the same event key as the webhook.
-    provider_payment = await YooKassaClient().get_payment(payment.provider_payment_id)
+    await enforce_rate_limit(
+        db, request, action="payment_return_order", resource=str(order.id),
+        resource_limit=40, resource_period=timedelta(minutes=1),
+    )
+
+    # The return redirect can arrive before the webhook. Reuse a very recent
+    # provider response, then reconcile using the same event key as the webhook.
+    provider_payment_id = payment.provider_payment_id
+    expected_amount = payment.amount
+    expected_currency = payment.currency
+    checked_at = payment.provider_checked_at
+    if checked_at is not None and checked_at.tzinfo is None:
+        checked_at = checked_at.replace(tzinfo=timezone.utc)
+    cache_is_fresh = (
+        checked_at is not None
+        and datetime.now(timezone.utc) - checked_at < timedelta(seconds=10)
+        and isinstance(payment.provider_status_cache, dict)
+        and isinstance(payment.provider_status_cache.get("status"), str)
+    )
+    if cache_is_fresh:
+        provider_payment = payment.provider_status_cache
+    else:
+        await db.rollback()  # release the read transaction and connection before provider I/O
+        provider_payment = await YooKassaClient().get_payment(provider_payment_id)
     provider_status = provider_payment.get("status")
     amount = (provider_payment.get("amount") or {}).get("value")
     currency = (provider_payment.get("amount") or {}).get("currency")
-    if amount is None or Decimal(str(amount)) != payment.amount or currency != payment.currency:
+    if amount is None or Decimal(str(amount)) != expected_amount or currency != expected_currency:
         raise HTTPException(status_code=409, detail="Сумма или валюта платежа не совпадает")
+
+    # Serialize reconciliation only after the external call. The webhook locks in
+    # payment-then-order order, so use the same order here to avoid lock inversion.
+    payment = await db.scalar(
+        select(Payment).where(Payment.provider_payment_id == provider_payment_id).with_for_update()
+    )
+    order = await db.scalar(select(Order).where(Order.id == parsed_order_id).with_for_update())
+    if payment is None or order is None or payment.order_id != order.id:
+        raise HTTPException(status_code=409, detail="Платёж изменился. Повторите проверку")
+    latest_payment_id = await db.scalar(
+        select(Payment.id).where(Payment.order_id == order.id)
+        .order_by(Payment.created_at.desc()).limit(1)
+    )
+    if latest_payment_id != payment.id or payment.amount != expected_amount or payment.currency != expected_currency:
+        raise HTTPException(status_code=409, detail="Платёж изменился. Повторите проверку")
+
+    payment.provider_checked_at = datetime.now(timezone.utc)
+    payment.provider_status_cache = {
+        "status": provider_status,
+        "amount": provider_payment.get("amount"),
+    }
 
     if provider_status == "succeeded":
         event_name = "payment.succeeded"
@@ -461,6 +522,17 @@ async def get_payment_return_status(
             order_items = (await db.execute(
                 select(OrderItem).where(OrderItem.order_id == order.id).order_by(OrderItem.id)
             )).scalars().all()
+            latest_history = None
+            if order.status == OrderStatus.CANCELLED:
+                latest_history = await db.scalar(
+                    select(OrderStatusHistory)
+                    .where(OrderStatusHistory.order_id == order.id)
+                    .order_by(OrderStatusHistory.created_at.desc())
+                    .limit(1)
+                )
+            manually_cancelled = is_manually_cancelled(
+                order.status, latest_history.comment if latest_history else None
+            )
             reservations_by_product = {r.product_id: r for r in reservations}
             can_mark_paid = (
                 order.status == OrderStatus.AWAITING_PAYMENT
@@ -481,6 +553,21 @@ async def get_payment_return_status(
                 comment = "Оплата подтверждена ЮKassa после возврата клиента"
             elif order.status == OrderStatus.PAID:
                 comment = "Повторная проверка успешной оплаты ЮKassa"
+            elif manually_cancelled:
+                # Preserve the cancellation and release any reservation left active
+                # by a concurrent cancellation/payment callback.
+                for reservation in reservations:
+                    if reservation.released_at is None:
+                        balance = await db.scalar(select(StockBalance).where(
+                            StockBalance.warehouse_id == reservation.warehouse_id,
+                            StockBalance.product_id == reservation.product_id,
+                        ).with_for_update())
+                        if balance is not None:
+                            balance.reserved_quantity = max(0, balance.reserved_quantity - reservation.quantity)
+                        reservation.released_at = now
+                    reservation.status = "expired"
+                order.status = OrderStatus.CANCELLED
+                comment = "Успешная оплата после ручной отмены; заказ оставлен отменённым, требуется возврат"
             else:
                 for reservation in reservations:
                     if reservation.released_at is None:
@@ -529,7 +616,7 @@ async def get_payment_return_status(
             await db.commit()
         else:
             # Already processed by webhook; keep the current database state.
-            pass
+            await db.commit()
     elif provider_status == "canceled":
         if payment.status != PaymentStatus.SUCCEEDED:
             payment.status = PaymentStatus.CANCELED
@@ -538,9 +625,11 @@ async def get_payment_return_status(
                 order.payment_status = PaymentStatus.CANCELED
                 await enqueue_order_event(db, order, "payment.canceled")
             await db.commit()
+        else:
+            await db.commit()
     else:
-        # Pending payment: no local state mutation is needed.
-        pass
+        # Persist the short provider-response cache for pending payments too.
+        await db.commit()
 
     if provider_status == "succeeded" and order.status == OrderStatus.CANCELLED:
         await auto_refund_cancelled_order_payment(
@@ -548,7 +637,8 @@ async def get_payment_return_status(
             reason=f"Автоматический возврат: заказ {order.order_number} отменён до подтверждения оплаты",
         )
 
-    if provider_status == "succeeded" and order.payment_status == PaymentStatus.SUCCEEDED:
+    if (provider_status == "succeeded" and order.payment_status == PaymentStatus.SUCCEEDED
+            and order.status not in (OrderStatus.CANCELLED, OrderStatus.WAITING_RESTOCK, OrderStatus.COMPLETED)):
         await enqueue_paid_order_dispatch(db, order)
         await db.commit()
         background_tasks.add_task(_dispatch_paid_order_background, str(order.id))

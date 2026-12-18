@@ -13,14 +13,19 @@ from app.models.entities import (
     Order, OrderItem, OrderStatusHistory, User, LoyaltyAccount,
     Referral, PromoCode, UserProfile, ProductReview, AppSetting,
     OrderStatus, Payment, PaymentStatus, StockReservation, StockBalance,
-    Shipment, ShipmentStatus, UserConsent,
+    Shipment, ShipmentStatus, UserConsent, ReviewMediaUpload,
 )
 from app.services.referrals import ensure_user_referral_code
 from app.core.config import settings
 from app.api.catalog import image_public_url
 from app.services.phone import normalize_phone_number, phone_lookup_variants
+from app.services.review_media import (
+    MAX_FILES_PER_USER_PER_24H,
+    MAX_BYTES_PER_USER_PER_24H,
+    review_media_quota_allows,
+)
 from pydantic import BaseModel, EmailStr, Field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 router = APIRouter(prefix="/users", tags=["customer-account"])
 
@@ -138,10 +143,12 @@ async def upload_review_media(
     order_id: str, product_id: str = Query(...), file: UploadFile = File(...),
     user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
-    order = await db.scalar(select(Order).where(Order.id == parse_uuid(order_id), Order.user_id == user.id))
+    user_id = user.id
+    parsed_order_id = parse_uuid(order_id)
+    pid = parse_uuid(product_id)
+    order = await db.scalar(select(Order).where(Order.id == parsed_order_id, Order.user_id == user_id))
     if order is None or order.status != "completed":
         raise HTTPException(status_code=409, detail="Медиа можно прикрепить к отзыву завершённого заказа")
-    pid = parse_uuid(product_id)
     purchased = await db.scalar(select(OrderItem.id).where(OrderItem.order_id == order.id, OrderItem.product_id == pid))
     if purchased is None:
         raise HTTPException(status_code=400, detail="Товар не входит в этот заказ")
@@ -159,7 +166,57 @@ async def upload_review_media(
     data = await file.read(limit + 1)
     if not data or len(data) > limit or not check(data):
         raise HTTPException(status_code=413 if len(data) > limit else 415, detail="Файл пуст, слишком большой или имеет неверный формат")
-    key = f"reviews/{user.id}/{uuid.uuid4().hex}{ext}"
+
+    # Release the read transaction before filesystem work, then lock the order
+    # and user rows to serialize concurrent uploads against the same quotas.
+    await db.rollback()
+    order = await db.scalar(
+        select(Order).where(Order.id == parsed_order_id, Order.user_id == user_id).with_for_update()
+    )
+    if order is None or order.status != "completed":
+        raise HTTPException(status_code=409, detail="Медиа можно прикрепить к отзыву завершённого заказа")
+    purchased = await db.scalar(select(OrderItem.id).where(OrderItem.order_id == order.id, OrderItem.product_id == pid))
+    if purchased is None:
+        raise HTTPException(status_code=400, detail="Товар не входит в этот заказ")
+    locked_user_id = await db.scalar(select(User.id).where(User.id == user_id).with_for_update())
+    if locked_user_id is None:
+        raise HTTPException(status_code=401, detail="Учётная запись недоступна")
+    existing_review = await db.scalar(select(ProductReview.id).where(
+        ProductReview.user_id == user_id,
+        ProductReview.order_id == order.id,
+        ProductReview.product_id == pid,
+    ))
+    if existing_review:
+        raise HTTPException(status_code=409, detail="Отзыв на этот товар уже отправлен")
+
+    now = datetime.now(timezone.utc)
+    stats = await db.execute(select(
+        func.count(ReviewMediaUpload.id),
+        func.coalesce(func.sum(ReviewMediaUpload.size_bytes), 0),
+    ).where(
+        ReviewMediaUpload.user_id == user_id,
+        ReviewMediaUpload.created_at >= now - timedelta(hours=24),
+    ))
+    files_last_24h, bytes_last_24h = stats.one()
+    files_for_order_product = await db.scalar(select(func.count(ReviewMediaUpload.id)).where(
+        ReviewMediaUpload.user_id == user_id,
+        ReviewMediaUpload.order_id == order.id,
+        ReviewMediaUpload.product_id == pid,
+    )) or 0
+    if not review_media_quota_allows(
+        files_last_24h=files_last_24h,
+        bytes_last_24h=bytes_last_24h,
+        files_for_order_product=files_for_order_product,
+        incoming_bytes=len(data),
+    ):
+        raise HTTPException(
+            status_code=429,
+            detail=(f"Достигнут лимит загрузки: не более {MAX_FILES_PER_USER_PER_24H} файлов "
+                    f"и {MAX_BYTES_PER_USER_PER_24H // (1024 * 1024)} МБ за 24 часа; "
+                    "к одному отзыву можно прикрепить не более 5 файлов"),
+        )
+
+    key = f"reviews/{user_id}/{uuid.uuid4().hex}{ext}"
     root = Path(settings.media_storage_path).resolve()
     target = (root / key).resolve()
     if root not in target.parents:
@@ -170,6 +227,21 @@ async def upload_review_media(
         with os.fdopen(fd, "wb") as out:
             out.write(data); out.flush(); os.fsync(out.fileno())
         os.replace(temp, target)
+        db.add(ReviewMediaUpload(
+            user_id=user_id,
+            order_id=order.id,
+            product_id=pid,
+            object_key=key,
+            size_bytes=len(data),
+        ))
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     finally:
         try: os.unlink(temp)
         except OSError: pass
@@ -184,6 +256,7 @@ async def create_order_review(
     if order is None: raise HTTPException(status_code=404, detail="Заказ не найден")
     if order.status != "completed":
         raise HTTPException(status_code=409, detail="Оставить отзыв можно после завершения заказа")
+    await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
     product_id = parse_uuid(payload.product_id)
     purchased = await db.scalar(select(OrderItem.id).where(
         OrderItem.order_id == order.id, OrderItem.product_id == product_id
@@ -198,10 +271,24 @@ async def create_order_review(
         raise HTTPException(status_code=422, detail="Можно прикрепить не более 5 файлов")
     # Only accept media hosted by this API's own media endpoint.
     media = []
+    uploads_by_url = {}
+    media_prefix = settings.api_public_base_url.rstrip("/") + "/media/"
     for value in payload.media_urls:
-        expected_prefix = settings.api_public_base_url.rstrip("/") + "/media/reviews/"
-        if not value.startswith(expected_prefix):
+        if not value.startswith(media_prefix):
             raise HTTPException(status_code=422, detail="Недопустимая ссылка на медиа")
+        if value in uploads_by_url:
+            raise HTTPException(status_code=422, detail="Один файл нельзя прикрепить повторно")
+        object_key = value[len(media_prefix):]
+        upload = await db.scalar(select(ReviewMediaUpload).where(
+            ReviewMediaUpload.user_id == user.id,
+            ReviewMediaUpload.order_id == order.id,
+            ReviewMediaUpload.product_id == product_id,
+            ReviewMediaUpload.object_key == object_key,
+            ReviewMediaUpload.review_id.is_(None),
+        ).with_for_update())
+        if upload is None:
+            raise HTTPException(status_code=422, detail="Медиа не загружено для этого заказа и товара")
+        uploads_by_url[value] = upload
         media.append({"url": value, "type": "video" if value.lower().endswith((".mp4", ".webm")) else "image"})
     if not payload.dissemination_consent_accepted:
         raise HTTPException(status_code=422, detail="Подтвердите отдельное согласие на распространение персональных данных")
@@ -213,15 +300,19 @@ async def create_order_review(
     media = [m for m in media if m not in disallowed_media]
     media_root = Path(settings.media_storage_path).resolve()
     for item in disallowed_media:
-        key = item["url"].split("/media/", 1)[-1]
+        upload = uploads_by_url[item["url"]]
+        key = upload.object_key
         target = (media_root / key).resolve()
         if media_root in target.parents:
             try: target.unlink(missing_ok=True)
             except OSError: pass
+        await db.delete(upload)
     review = ProductReview(user_id=user.id, order_id=order.id, product_id=product_id,
                            rating=payload.rating, text=payload.text.strip(), media=media,
                            publication_consent=consent, public_display_name=(payload.public_display_name or "").strip() or None, moderation_status="pending")
     db.add(review); await db.flush()
+    for item in media:
+        uploads_by_url[item["url"]].review_id = review.id
     db.add(UserConsent(user_id=user.id, consent_type="dissemination", document_version="2026-11-30",
                        action="granted", details={"review_id": str(review.id), "categories": consent,
                        "media_urls": [m["url"] for m in media]}, source="review_submission"))

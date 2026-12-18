@@ -21,6 +21,8 @@ class ProductResponse(BaseModel):
     article: str | None
     description: str | None
     retail_price: Decimal
+    old_price: Decimal | None = None
+    discount_percent: int | None = None
     currency: str
     category_id: str | None
     images: list[ProductImageResponse] = []

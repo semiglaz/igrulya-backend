@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from html import escape
 import httpx
@@ -15,6 +16,66 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("igrulya.telegram_worker")
 POLL_SECONDS = 3
 MAX_ATTEMPTS = 12
+
+_TELEGRAM_BOT_URL = re.compile(
+    r"(https?://api\.telegram\.org/bot)[^/\s'\"<>]+",
+    re.IGNORECASE,
+)
+
+
+def redact_telegram_bot_url(value: str) -> str:
+    """Hide Telegram's path-based bot credential before it reaches logs."""
+    return _TELEGRAM_BOT_URL.sub(lambda match: f"{match.group(1)}[REDACTED]", value)
+
+
+class TelegramBotTokenLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        original = record.getMessage()
+        message = redact_telegram_bot_url(original)
+        if message != original:
+            record.msg = message
+            record.args = ()
+        return True
+
+
+_httpx_logger = logging.getLogger("httpx")
+if not any(isinstance(item, TelegramBotTokenLogFilter) for item in _httpx_logger.filters):
+    _httpx_logger.addFilter(TelegramBotTokenLogFilter())
+
+
+def telegram_error_category(status_code: int, description: object = "") -> str:
+    """Return a bounded diagnostic code without persisting Telegram response text."""
+    normalized = str(description or "").casefold()
+    if "chat not found" in normalized:
+        return "chat_not_found"
+    if "can't parse entities" in normalized or "cannot parse entities" in normalized:
+        return "invalid_message_format"
+    if "message is too long" in normalized:
+        return "message_too_long"
+    if "bot was blocked" in normalized:
+        return "bot_blocked"
+    if status_code == 401:
+        return "invalid_bot_token"
+    if status_code == 403:
+        return "forbidden"
+    if status_code == 429:
+        return "rate_limited"
+    if status_code == 400:
+        return "bad_request"
+    if status_code >= 500:
+        return "telegram_service_error"
+    return "telegram_rejected"
+
+
+def telegram_error_retryable(status_code: int) -> bool:
+    return status_code == 429 or status_code >= 500
+
+
+class TelegramAPIError(RuntimeError):
+    def __init__(self, status_code: int, category: str):
+        self.status_code = status_code
+        self.category = category
+        super().__init__(f"Telegram API HTTP {status_code} ({category})")
 
 # Human-readable labels for internal enum values stored in the database.
 ORDER_STATUS_RU = {
@@ -144,10 +205,12 @@ async def deliver_one(client: httpx.AsyncClient, token: str) -> bool:
             f"https://api.telegram.org/bot{token}/sendMessage",
             json={"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True},
         )
-        response.raise_for_status()
         data = response.json()
-        if not data.get("ok"):
-            raise RuntimeError(str(data.get("description", "Telegram API returned ok=false")))
+        if response.is_error or data.get("ok") is not True:
+            raise TelegramAPIError(
+                response.status_code,
+                telegram_error_category(response.status_code, data.get("description")),
+            )
         message_id = (data.get("result") or {}).get("message_id")
         async with SessionLocal() as db:
             row = await db.get(NotificationDelivery, delivery_id)
@@ -159,18 +222,28 @@ async def deliver_one(client: httpx.AsyncClient, token: str) -> bool:
                 row.last_error = None
                 await db.commit()
     except Exception as exc:
+        if isinstance(exc, TelegramAPIError):
+            safe_error = str(exc)
+        elif isinstance(exc, httpx.RequestError):
+            safe_error = f"Telegram transport error ({type(exc).__name__})"
+        else:
+            safe_error = f"Telegram delivery error ({type(exc).__name__})"
         async with SessionLocal() as db:
             row = await db.get(NotificationDelivery, delivery_id)
             if row:
-                row.last_error = str(exc)[:2000]
+                row.last_error = safe_error[:256]
                 row.locked_at = None
-                if row.attempts >= MAX_ATTEMPTS:
+                permanent_api_rejection = (
+                    isinstance(exc, TelegramAPIError)
+                    and not telegram_error_retryable(exc.status_code)
+                )
+                if permanent_api_rejection or row.attempts >= MAX_ATTEMPTS:
                     row.status = "failed"
                 else:
                     row.status = "retry"
                     row.next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=min(3600, 15 * (2 ** (row.attempts - 1))))
                 await db.commit()
-        log.exception("Telegram delivery failed; delivery_id=%s", delivery_id)
+        log.error("Telegram delivery failed; delivery_id=%s; %s", delivery_id, safe_error)
     return True
 
 async def run_forever() -> None:

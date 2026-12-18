@@ -1,5 +1,5 @@
 """Create customer saved addresses table (model existed but migration was missing)."""
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
@@ -10,6 +10,52 @@ depends_on = None
 
 
 def upgrade():
+    if context.is_offline_mode():
+        op.execute("""
+        DO $migration$
+        BEGIN
+            IF to_regclass('user_addresses') IS NULL THEN
+                CREATE TABLE user_addresses (
+                    id UUID NOT NULL PRIMARY KEY,
+                    user_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+                    title VARCHAR(100) NOT NULL,
+                    recipient_name VARCHAR(200) NOT NULL,
+                    phone VARCHAR(32) NOT NULL,
+                    country VARCHAR(2) DEFAULT 'RU' NOT NULL,
+                    region VARCHAR(120),
+                    city VARCHAR(120) NOT NULL,
+                    postal_code VARCHAR(20),
+                    address_line VARCHAR(500) NOT NULL,
+                    is_default BOOLEAN DEFAULT FALSE NOT NULL,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL
+                );
+            END IF;
+            IF to_regclass('ix_user_addresses_user_id') IS NULL THEN
+                CREATE INDEX ix_user_addresses_user_id ON user_addresses (user_id);
+            END IF;
+            WITH ranked AS (
+                SELECT id,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY user_id
+                           ORDER BY updated_at DESC, created_at DESC
+                       ) AS rn
+                FROM user_addresses
+                WHERE is_default = TRUE
+            )
+            UPDATE user_addresses
+            SET is_default = FALSE
+            WHERE id IN (SELECT id FROM ranked WHERE rn > 1);
+            IF to_regclass('uq_user_addresses_one_default_per_user') IS NULL THEN
+                CREATE UNIQUE INDEX uq_user_addresses_one_default_per_user
+                ON user_addresses (user_id)
+                WHERE is_default = TRUE;
+            END IF;
+        END
+        $migration$;
+        """)
+        return
+
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     if "user_addresses" not in inspector.get_table_names():
@@ -38,6 +84,21 @@ def upgrade():
 
 
 def downgrade():
+    if context.is_offline_mode():
+        op.execute("""
+        DO $migration$
+        BEGIN
+            IF to_regclass('user_addresses') IS NOT NULL THEN
+                IF to_regclass('uq_user_addresses_one_default_per_user') IS NOT NULL THEN
+                    DROP INDEX uq_user_addresses_one_default_per_user;
+                END IF;
+                DROP TABLE user_addresses;
+            END IF;
+        END
+        $migration$;
+        """)
+        return
+
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     if "user_addresses" not in inspector.get_table_names():

@@ -18,6 +18,17 @@ async def get_current_staff(
     staff = result.scalar_one_or_none()
     if staff is None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Доступ только для сотрудников")
+    privileged_role = await db.scalar(
+        select(Role.id)
+        .join(StaffRole, StaffRole.role_id == Role.id)
+        .where(StaffRole.staff_id == staff.id, Role.name.in_(("owner", "administrator")))
+        .limit(1)
+    )
+    if privileged_role is not None and not getattr(user, "_mfa_authenticated", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Для доступа владельца и администратора требуется MFA",
+        )
     return staff
 
 async def staff_has_permission(
